@@ -2,6 +2,15 @@
 
 Each version's section becomes its GitHub release's notes when its `v<version>` tag is pushed.
 
+## 0.4.2 - 2026-12-24
+
+### Fixed
+
+- When Bambu Lab's cloud refuses the printer list (it has been answering 403), the pane follows the printer it saw last instead of stopping at an error. Without a printer seen before, it still shows the error.
+- Signing in again to the same account keeps the known printer.
+- Cancelling a sign-in no longer changes the saved email.
+- `bridge.log` records the cloud's HTTP errors, without serial numbers.
+
 ## 0.4.1 - 2026-10-22
 
 ### Fixed

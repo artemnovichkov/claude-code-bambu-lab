@@ -253,6 +253,8 @@ class Cloud:
             answer = {}
         if not isinstance(answer, dict):
             answer = {"items": answer}
+        if status >= 400:
+            log("cloud: HTTP", status, path.split("?")[0] or "two-factor sign-in")  # the query can hold a serial
         if status == 401 and signed and again:
             if self.renew(token):
                 return self.call(method, path, body, signed, url, again=False)
@@ -304,12 +306,12 @@ def token_pair(answer, headers=None):
 
 def sign_in():
     """Runs the sign-in dialogs; answers a toast."""
-    saved.put(cloud=REGION)
+    if saved.get("cloud") != REGION:
+        saved.put(cloud=REGION, uid="", devices=[], tasks={})
     email = dialog("Your Bambu Lab account's email:", saved.get("email") or "")
     if not email:
         return "Sign-in cancelled"
     email = email.strip()
-    saved.put(email=email)
     password = dialog("Password for %s. It goes to Bambu Lab only and is never stored.\n\n"
                       "Leave it empty to get a code by email instead." % email, hidden=True)
     if password is None:
@@ -339,7 +341,11 @@ def sign_in():
     if not access:
         raise Problem(answer.get("error") or answer.get("message") or "Bambu Lab didn't sign you in")
     cloud.keep(access, refresh)
-    saved.put(uid="", devices=[], tasks={})
+    if email.lower() == (saved.get("email") or "").lower():
+        saved.put(email=email)  # the same account: its uid and printers still hold, should the API not give them again
+    else:
+        saved.put(email=email, uid="", devices=[], tasks={})
+    session.devices_at = 0
     log("sign-in: done")
     session.wake()
     return "Signed in to Bambu Lab"
@@ -759,7 +765,10 @@ class Session:
                 self.devices_at, self.error = time.time(), ""
             except Problem as e:
                 self.error = str(e)
-                return
+                if not cloud.signed_in() or not saved.get("devices"):
+                    return
+                # The broker may still answer when the API doesn't: follow the printer last seen, ask again later.
+                self.devices_at, self.error = time.time(), ""
         device = self.device()
         if not device:
             self.drop()
