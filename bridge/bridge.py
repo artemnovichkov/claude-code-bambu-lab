@@ -53,16 +53,16 @@ CLOUDS = {
 }
 HMS_URL = "https://e.bambulab.com/query.php?lang=en"
 
-# Bambu's API serves slicers, so the requests introduce themselves the way a slicer's network agent does.
-HEADERS = {
-    "User-Agent": "bambu_network_agent/01.09.05.01",
-    "X-BBL-Client-Name": "OrcaSlicer",
-    "X-BBL-Client-Type": "slicer",
-    "X-BBL-Client-Version": "01.09.05.51",
-    "X-BBL-Language": "en-US",
-    "Content-Type": "application/json",
-    "Accept": "application/json",
-}
+def own_version():
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".claude-plugin", "plugin.json")) as f:
+            return str(json.load(f)["version"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return "0"
+
+
+# Bambu asks third-party software to say who it is rather than pass for a slicer.
+HEADERS = {"User-Agent": "claude-bambu/" + own_version(), "Accept": "application/json"}
 
 FIXTURE = os.environ.get("BAMBU_FIXTURE") or ""
 REGION = "china" if (os.environ.get("BAMBU_REGION") or "").lower() == "china" else "global"
@@ -88,6 +88,7 @@ KEEPALIVE = 60          # seconds, MQTT
 QUIET_PUSHALL = 300     # seconds without a report before asking for everything again
 DEVICES_EVERY = 600     # seconds between bound-printer lists
 TASKS_EVERY = 600       # seconds between task lists, besides job changes
+REFUSED_PAUSE = 3600    # seconds without API requests after the cloud answers 403 or 429
 
 out_lock = threading.Lock()
 changed = threading.Event()
@@ -189,6 +190,7 @@ class Cloud:
         self.access = keychain_get("access")
         self.refresh = keychain_get("refresh")
         self.signed_out = ""
+        self.paused_until, self.paused_by = 0.0, 0
 
     @property
     def urls(self):
@@ -237,8 +239,12 @@ class Cloud:
         if signed:
             if not token:
                 raise Problem("Not signed in to Bambu Lab")
+            if time.time() < self.paused_until:
+                raise Problem("Bambu Lab's cloud answered %d" % self.paused_by)
             headers["Authorization"] = "Bearer " + token
         data = json.dumps(body).encode() if body is not None else None
+        if data is not None:
+            headers["Content-Type"] = "application/json"
         request = urllib.request.Request(url, data=data, method=method, headers=headers)
         try:
             with urllib.request.urlopen(request, timeout=20) as response:
@@ -255,6 +261,8 @@ class Cloud:
             answer = {"items": answer}
         if status >= 400:
             log("cloud: HTTP", status, path.split("?")[0] or "two-factor sign-in")  # the query can hold a serial
+        if status in (403, 429) and signed:
+            self.paused_until, self.paused_by = time.time() + REFUSED_PAUSE, status
         if status == 401 and signed and again:
             if self.renew(token):
                 return self.call(method, path, body, signed, url, again=False)
@@ -346,6 +354,7 @@ def sign_in():
     else:
         saved.put(email=email, uid="", devices=[], tasks={})
     session.devices_at = 0
+    cloud.paused_until = 0.0
     log("sign-in: done")
     session.wake()
     return "Signed in to Bambu Lab"
@@ -1272,6 +1281,9 @@ def run_command(cmd, entry=None):
             emit({"toast": "Signed out of Bambu Lab"})
         elif cmd == "refresh":
             session.devices_at = 0
+            cloud.paused_until = 0.0  # the person asked, so try the API again now
+            if session.printer:
+                session.printer.tasks_at = 0.0
             session.wake()
             if session.printer and session.printer.connected:
                 session.printer.ask_everything()

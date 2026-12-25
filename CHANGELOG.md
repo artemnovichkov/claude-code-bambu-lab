@@ -2,6 +2,13 @@
 
 Each version's section becomes its GitHub release's notes when its `v<version>` tag is pushed.
 
+## 0.4.3 - 2026-12-25
+
+### Fixed
+
+- The thumbnail, the print's settings and Skip are back. Bambu Lab's cloud blocks clients that pass for OrcaSlicer, so the bridge now introduces itself as `claude-bambu`.
+- When the cloud refuses a request (403 or 429), the bridge waits an hour before asking again instead of repeating it. `/bambu refresh` asks at once.
+
 ## 0.4.2 - 2026-12-24
 
 ### Fixed

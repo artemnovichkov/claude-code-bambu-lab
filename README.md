@@ -72,7 +72,7 @@ Each Claude Code session runs its own bridge, so several open sessions mean seve
 
 ## Known limits
 
-- Bambu Lab's cloud API isn't public. The bridge introduces itself the way a slicer's network agent does, as other third-party Bambu tools do, and Bambu may change or close that access at any time.
+- Bambu Lab's cloud API isn't public. The bridge introduces itself as `claude-bambu`, as Bambu asks of third-party software, and Bambu may change, limit or close that access at any time. When the cloud refuses a request, the bridge waits an hour before asking again; `/bambu refresh` asks at once.
 - Pause, resume, stop, skip and the light go through the cloud; how quickly the printer acts on them depends on Bambu's service.
 - The print settings and the objects to skip come from the slicer's files Bambu keeps with the cloud task, so a print the cloud has no task for shows neither.
 

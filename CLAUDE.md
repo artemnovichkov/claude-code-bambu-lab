@@ -23,7 +23,7 @@ A Claude Code plugin ("mod") named `bambu`: a pane beside the chat showing a Bam
 - Tokens: Keychain service `claude-bambu`, accounts `access` / `refresh`, written through `security -i` so they never appear in `ps`. A 401 first re-reads the Keychain (another session's bridge may have renewed), then trades the refresh token.
 - MQTT 3.1.1, QoS 0, own client over TLS to `us.mqtt.bambulab.com:8883` (`cn.` for china), user `u_<uid>`, password the access token. Subscribes `device/<serial>/report`, publishes to `device/<serial>/request`, sends `pushall` on connect and after 5 quiet minutes. Partial reports merge into the full one (`merge()`: lists of `{"id"}` entries merge by id).
 - Newer firmware (P2S) packs temperatures as `target << 16 | current` under `device.extruder/bed/ctc.info.temp`; older fields are the fallback.
-- Requests carry slicer-style headers (`X-BBL-Client-*`); Bambu's API answers slicers. Documented as a known limit in the README.
+- Requests say who they are: `User-Agent: claude-bambu/<version>`, no `X-BBL-Client-*`. Bambu blocks clients that pass for OrcaSlicer (November 2026) and asks third-party software to use its own identifier: never put a slicer's identity back. A 403 or 429 pauses API requests for an hour (`REFUSED_PAUSE`); `refresh` and sign-in lift the pause.
 - Data lives in `~/Library/Application Support/claude-bambu/` (`state.json`, `covers/`, `hms-tables.json` (HMS wording per printer type: the serial's first three characters as `d=`), `bridge.log`). The log never holds tokens, passwords or serials: keep it that way.
 - Plate covers: downloaded, `sips -Z 320`, cropped to the opaque area by the bridge's own PNG decoder (`png_pixels`).
 
