@@ -343,3 +343,88 @@ test('an idle printer, or the setting off, leaves the prompt alone', { options: 
   expect(await ui.find({ type: 'Text' })).toBeUndefined()
   await ui.unmount()
 })
+
+const STATUS = {
+  state: 'active',
+  printer: 'Workshop P2S',
+  nozzle: '0.4 mm hardened steel',
+  stage: 'Printing',
+  print: { name: '3DBenchy', percent: 19, paused: false, left: '2h 37m left' },
+  temperatures: [{ part: 'Nozzle', celsius: 216, target: 220 }],
+  ams: [
+    {
+      unit: 'AMS',
+      slots: [
+        { slot: 'A1', filament: 'PLA Basic', type: 'PLA', color: '#FFFFFF', remainPercent: 90, remainGrams: 900, feeding: true },
+        { slot: 'A2', empty: true },
+      ],
+    },
+  ],
+  errors: ['AMS A Slot 2 filament has run out.'],
+  notices: ['Threaded rods need lubrication now.'],
+}
+
+const CALL = {
+  plugin: 'bambu',
+  component: 'ToolUse',
+  requestId: 'call-1',
+  props: { tool_use_id: 'call-1', tool: 'mcp__bambu__status', input: {}, isRunning: false, isErrored: false, isInterrupted: false },
+} as const
+
+test("a status call's row carries what it answered, however the engine keeps the text", async ($, on) => {
+  on('command.register', () => ({ value: { command: 'bambu' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('ui.log', () => ({ value: undefined }))
+  bridge(on, [{ view: IDLE }])
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+  const text = JSON.stringify(STATUS)
+  for (const surface of ['terminal', 'desktop', 'mobile'] as const) {
+    for (const output of [text, [{ type: 'text', text }], { content: [{ type: 'text', text }] }]) {
+      const ui = await $.ui.mount({ ...CALL, surface, props: { ...CALL.props, output } })
+      // The printer then, not now: the bridge says idle, the call said printing.
+      expect(await ui.find({ type: 'Text', text: /^Printing$/ })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: /^3DBenchy · 19% · 2h 37m left$/ })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: /^A1 PLA 90%$/ })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: /^A2 empty$/ })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: /^Nozzle 216°$/ })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: /^! AMS A Slot 2 filament has run out\.$/ })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: /^Threaded rods need lubrication now\.$/ })).toBeDefined()
+      await ui.unmount()
+    }
+  }
+})
+
+test('a running, failed or unfolded status call keeps the plain row', async ($, on) => {
+  on('command.register', () => ({ value: { command: 'bambu' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('ui.log', () => ({ value: undefined }))
+  bridge(on, [{ view: IDLE }])
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+  const output = JSON.stringify(STATUS)
+  for (const props of [{ isRunning: true }, { isErrored: true, output: 'No such tool' }, { isExpanded: true, output }, { output: 'not JSON' }]) {
+    const ui = await $.ui.mount({ ...CALL, surface: 'desktop', props: { ...CALL.props, ...props } })
+    expect(await ui.find({ type: 'Text', text: /3DBenchy|^Printing$/ })).toBeUndefined()
+    await ui.unmount()
+  }
+})
+
+test('an idle printer names its last print once, without repeating how it ended', async ($, on) => {
+  on('command.register', () => ({ value: { command: 'bambu' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('ui.log', () => ({ value: undefined }))
+  bridge(on, [{ view: IDLE }])
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+  const last = { name: '3DBenchy', result: 'Finished', when: '8h ago' }
+  for (const [stage, text] of [['Finished', /^3DBenchy · 8h ago$/], ['Idle', /^3DBenchy · finished 8h ago$/]] as const) {
+    const output = JSON.stringify({ state: 'idle', stage, lastPrint: last })
+    const ui = await $.ui.mount({ ...CALL, surface: 'desktop', props: { ...CALL.props, output } })
+    expect(await ui.find({ type: 'Text', text })).toBeDefined()
+    await ui.unmount()
+  }
+})

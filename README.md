@@ -64,7 +64,7 @@ In `/plugin` → bambu → configure:
 
 ## What Claude can read
 
-The `status` tool (`mcp__bambu__status`) answers with the printer's state, the print (name, settings, percent, layer, time left), temperatures, the nozzle fitted, each AMS slot (filament, colour, percent and grams left) and the printer's errors and notices in words. It only reads: pausing, stopping and skipping stay with the pane's buttons.
+The `status` tool (`mcp__bambu__status`) answers with the printer's state, the print (name, settings, percent, layer, time left), temperatures, the nozzle fitted, each AMS slot (filament, colour, percent and grams left) and the printer's errors and notices in words. It only reads: pausing, stopping and skipping stay with the pane's buttons. In the transcript, the call's row carries a short summary of what it answered (the print, each spool's colour, type and percent left, temperatures, the printer's notices and errors) in place of raw JSON: a snapshot of that moment, which later changes leave alone.
 
 ## Commands
 

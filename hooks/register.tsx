@@ -280,6 +280,43 @@ async function runBridge($: EngineInterface, options: PluginOptions) {
   }))
 }
 
+/** What `statusOf` answers, as the card under the tool's row reads it back. */
+type Status = {
+  state: string
+  note?: string
+  printer?: string
+  nozzle?: string
+  stage?: string
+  print?: { name: string; percent: number; paused: boolean; left?: string }
+  lastPrint?: { name: string; result: string; when: string }
+  temperatures?: { part: string; celsius: number; target: number }[]
+  ams?: {
+    unit: string
+    slots: { slot: string; empty?: boolean; filament?: string; type?: string; color?: string; remainPercent?: number; remainGrams?: number; feeding?: boolean }[]
+  }[]
+  errors?: string[]
+  notices?: string[]
+}
+
+/** The status a call answered, wherever the engine keeps the tool's text: as a string, or in content blocks. */
+function snapshot(output: unknown, depth = 0): Status | null {
+  if (typeof output === 'string') {
+    try {
+      const parsed: unknown = JSON.parse(output)
+      return parsed && typeof parsed === 'object' && typeof (parsed as Status).state === 'string' ? (parsed as Status) : null
+    } catch {
+      return null
+    }
+  }
+  if (!output || typeof output !== 'object' || depth > 3) return null
+  for (const value of Array.isArray(output) ? output : Object.values(output)) {
+    const found = snapshot(value, depth + 1)
+    if (found) return found
+  }
+
+  return null
+}
+
 /** The printer as the model reads it: the view less what only the pane draws. */
 function statusOf(v: PrinterView | null): Record<string, unknown> {
   if (!v) return { state: 'starting', note: 'The bridge has not reported yet; ask again in a few seconds.' }
@@ -378,6 +415,83 @@ export const register: Register = (on, options) => {
   on('tool.run', { tool: 'mcp__bambu__status' }, async $ => {
     // An MCP-named tool's result is text (or content blocks): an object is refused once the model calls it.
     return { result: JSON.stringify(statusOf(await read($, view))) }
+  })
+
+  // Under the tool's row, what the call answered then: a snapshot, so an old call never shows today's printer.
+  on('ui.render', { component: 'ToolUse', props: { tool: 'mcp__bambu__status' } }, async ($, e, next) => {
+    const row = await next(e)
+    const { isRunning, isErrored, isExpanded } = e.props
+    const status = isRunning || isErrored || isExpanded ? null : snapshot(e.props.output)
+    if (!status) return row
+    const { Box, Text } = $.ui.resolve(e)
+    const errors = status.errors ?? []
+    const tone = errors.length ? 'error' : status.print?.paused ? 'warning' : status.print ? 'success' : undefined
+    const slots = (status.ams ?? []).flatMap(unit => unit.slots)
+    const temps = (status.temperatures ?? []).map(t => `${t.part} ${t.celsius}°`)
+    // The stage already says how the last print ended when the two are one word.
+    const said = (status.stage ?? '').toLowerCase() === (status.lastPrint?.result ?? '').toLowerCase()
+    const label = (text: string) => (
+      <Box width={5} flexShrink={0}>
+        <Text dimColor>{text}</Text>
+      </Box>
+    )
+    // A mobile app makes a card of a bordered Box that holds the row; elsewhere the card sits under it.
+    const mobile = e.surface === 'mobile'
+    const frame = { borderStyle: 'round' as const, borderDimColor: true, paddingX: 1 }
+
+    return (
+      <Box flexDirection="column" {...(mobile ? frame : {})}>
+        {row}
+        <Box flexDirection="column" {...(mobile ? {} : frame)}>
+          <Box gap={1}>
+            <Text color={tone} dimColor={!tone}>●</Text>
+            <Text bold>{status.stage || status.state}</Text>
+            {status.print ? (
+              <Text>{`${status.print.name} · ${status.print.percent}%${status.print.left ? ` · ${status.print.left}` : ''}`}</Text>
+            ) : status.lastPrint ? (
+              <Text dimColor>{[status.lastPrint.name, [said ? '' : status.lastPrint.result.toLowerCase(), status.lastPrint.when].filter(Boolean).join(' ')].filter(Boolean).join(' · ')}</Text>
+            ) : status.note ? (
+              <Text dimColor>{status.note}</Text>
+            ) : null}
+          </Box>
+          {slots.length ? (
+            <Box gap={1}>
+              {label('AMS')}
+              <Box columnGap={2} rowGap={0} flexWrap="wrap">
+                {slots.map(slot => (
+                  <Box key={slot.slot} gap={1}>
+                    <Text color={slot.empty ? undefined : swatch(slot.color ?? '')} dimColor={slot.empty}>
+                      {slot.empty ? '□' : '■'}
+                    </Text>
+                    <Text dimColor={slot.empty || !slot.feeding}>
+                      {slot.empty
+                        ? `${slot.slot} empty`
+                        : [slot.slot, slot.type || slot.filament, slot.remainPercent === undefined ? '' : `${slot.remainPercent}%`].filter(Boolean).join(' ')}
+                    </Text>
+                    {slot.feeding ? <Text bold>◂</Text> : null}
+                  </Box>
+                ))}
+              </Box>
+            </Box>
+          ) : null}
+          {temps.length ? (
+            <Box gap={1}>
+              {label('Temp')}
+              <Text dimColor>{temps.join(' · ')}</Text>
+            </Box>
+          ) : null}
+          {(status.notices ?? []).map(text => (
+            <Box key={text} gap={1}>
+              {label('Note')}
+              <Text color="warning">{text}</Text>
+            </Box>
+          ))}
+          {errors.map(text => (
+            <Text key={text} color="error">{`! ${text}`}</Text>
+          ))}
+        </Box>
+      </Box>
+    )
   })
 
   // The print beside the prompt while one runs, for a session with the pane closed.
