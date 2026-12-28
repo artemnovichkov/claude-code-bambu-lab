@@ -2,7 +2,7 @@
 
 Each version's section becomes its GitHub release's notes when its `v<version>` tag is pushed.
 
-## Unreleased
+## 0.6.0 - 2026-12-29
 
 ### Added
 

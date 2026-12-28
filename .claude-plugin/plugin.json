@@ -1,6 +1,6 @@
 {
   "name": "bambu",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "A Bambu Lab printer in a pane beside the chat: stage, progress, time left, temperatures, AMS filaments and the plate thumbnail, live from Bambu Lab's cloud. Claude can read it too, and a finished print raises a notification.",
   "author": {
     "name": "Artem Novichkov"
