@@ -62,6 +62,12 @@ In `/plugin` → bambu → configure:
 | `notify` | `on` raises a notification when a print finishes, fails or stops and when the printer reports an error; `off` shows a toast in the session instead. |
 | `progress` | `on` shows the running print's percentage and time left beside the prompt; `off` leaves it to the pane. |
 
+## Blueprint theme
+
+`/bambu theme on` puts a blueprint of a 3DBenchy behind the chat in the desktop app, with dark blue panels and gold accents to match. While the printer prints, the boat stands as far as the print does: its height follows the print's percentage, the layer being laid takes the feeding spool's colour (gold where that colour wouldn't show on the blue), and a paused print stands still. With no print running, the boat prints itself in a six-minute loop.
+
+The theme is off until you turn it on, dark only, and kept for later sessions. `/bambu theme off` turns it off.
+
 ## What Claude can read
 
 The `status` tool (`mcp__bambu__status`) answers with the printer's state, the print (name, settings, percent, layer, time left), temperatures, the nozzle fitted, each AMS slot (filament, colour, percent and grams left) and the printer's errors and notices in words. It only reads: pausing, stopping and skipping stay with the pane's buttons. In the transcript, the call's row carries a short summary of what it answered (the print, each spool's colour, type and percent left, temperatures, the printer's notices and errors) in place of raw JSON: a snapshot of that moment, which later changes leave alone.
@@ -71,6 +77,7 @@ The `status` tool (`mcp__bambu__status`) answers with the printer's state, the p
 - `/bambu`: open the pane
 - `/bambu sign-in`, `/bambu sign-out`
 - `/bambu refresh`: ask the printer for its full status and reload the printer list
+- `/bambu theme on`, `/bambu theme off`: the [blueprint theme](#blueprint-theme)
 
 ## How it works
 
@@ -124,4 +131,4 @@ Artem Novichkov, https://artemnovichkov.com/
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE), except the blueprint theme's sheet (its wash, paper tooth and grid, in `hooks/blueprint.ts`), which is adapted from the Blueprint scene of Anthropic's `theme-examples` plugin under [Apache-2.0](licenses/Apache-2.0.txt). The boat is redrawn from the 3DBenchy model, which is in the public domain (CC0).

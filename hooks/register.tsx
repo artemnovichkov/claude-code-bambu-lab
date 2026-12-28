@@ -1,12 +1,15 @@
 import { atom, read, update } from 'claude-code'
 import type { Child, EngineInterface, PluginOptions, Register } from 'claude-code'
 
-import type { AmsUnit, PlateObject, PrinterView, Slot, Tone } from '../types'
+import type { AmsUnit, Drawing, PlateObject, PrinterView, Slot, Tone } from '../types'
+import { blueprintSvg, drawingOf } from './blueprint'
+import { applyTheme, THEME_KEY } from './theme'
 
 const PANE = 'bambu'
 const view = atom({ plugin: 'bambu', key: 'view' } as const, null as PrinterView | null)
 const confirm = atom({ plugin: 'bambu', key: 'confirm' } as const, '')
 const skip = atom({ plugin: 'bambu', key: 'skip' } as const, null as number[] | null)
+const drawing = atom({ plugin: 'bambu', key: 'drawing' } as const, null as Drawing | null)
 
 const TONES: Record<Tone, string | undefined> = {
   ok: 'success',
@@ -254,6 +257,9 @@ async function runBridge($: EngineInterface, options: PluginOptions) {
           }
           if (message.view) {
             await update($, view, () => message.view ?? null)
+            // Written only when it changes: each write redraws the theme's backdrop.
+            const now = drawingOf(message.view)
+            if (JSON.stringify(await read($, drawing)) !== JSON.stringify(now)) await update($, drawing, () => now)
             // A pick belongs to one print.
             if (message.view.kind !== 'active') await update($, skip, () => null)
           }
@@ -278,6 +284,26 @@ async function runBridge($: EngineInterface, options: PluginOptions) {
     kind: 'looking' as const,
     message: 'The bridge keeps stopping; see ~/Library/Application Support/claude-bambu/bridge.log',
   }))
+}
+
+/** `/bambu theme on` and `off`: kept for later sessions, since the theme is off until the person asks for it. */
+async function themeCommand($: EngineInterface, word: string): Promise<string> {
+  if (word === 'on') {
+    const set = await applyTheme($)
+    await $.store.set(THEME_KEY, 'on')
+
+    return set.isDrawn ? 'Blueprint theme on.' : `Blueprint theme on, but nothing here draws it (${set.reason}).`
+  }
+  if (word === 'off') {
+    // A clear takes away whichever mod's theme stands, so it is asked only where this one was on.
+    if ((await $.store.get(THEME_KEY)) !== 'on') return 'The blueprint theme is off already.'
+    await $.store.set(THEME_KEY, 'off')
+    await $.theme.clear()
+
+    return 'Blueprint theme off.'
+  }
+
+  return `The blueprint theme is ${(await $.store.get(THEME_KEY)) === 'on' ? 'on' : 'off'}. Use /bambu theme on or /bambu theme off.`
 }
 
 /** What `statusOf` answers, as the card under the tool's row reads it back. */
@@ -377,8 +403,8 @@ export const register: Register = (on, options) => {
     const started = await next(e)
     await $.command.register({
       name: 'bambu',
-      description: 'Show the Bambu Lab printer pane, or sign in or out',
-      argumentHint: '[sign-in | sign-out | refresh]',
+      description: 'Show the Bambu Lab printer pane, sign in or out, or turn the blueprint theme on',
+      argumentHint: '[sign-in | sign-out | refresh | theme on | theme off]',
     })
     await $.tool.register({
       name: 'status',
@@ -396,6 +422,12 @@ export const register: Register = (on, options) => {
     })
     if (options.pane !== 'command') void $.ui.open({ id: PANE, title: 'Bambu' })
     void runBridge($, options)
+    // After the other plugins' start, so a theme one of them sets there doesn't cover the one the person turned on here.
+    try {
+      if ((await $.store.get(THEME_KEY)) === 'on') await applyTheme($)
+    } catch (error) {
+      $.ui.log(`bambu: theme not set: ${String(error)}`, { to: 'debug' })
+    }
 
     return started
   })
@@ -407,6 +439,7 @@ export const register: Register = (on, options) => {
 
       return { text: cmd === 'sign-in' ? 'Sign in through the Bambu Lab dialogs.' : `Bambu: ${cmd} sent.` }
     }
+    if (/^theme\b/.test(cmd)) return { text: await themeCommand($, cmd.slice('theme'.length).trim()) }
     await $.ui.open({ id: PANE, title: 'Bambu' })
 
     return { text: 'Bambu pane opened.' }
@@ -492,6 +525,15 @@ export const register: Register = (on, options) => {
         </Box>
       </Box>
     )
+  })
+
+  // The theme's sheet, for its own backdrop alone.
+  on('ui.render', { component: 'Backdrop' }, async ($, e, next) => {
+    if ((e.surface !== 'desktop' && e.surface !== 'mobile') || e.props.plugin !== 'bambu') return next(e)
+    const { Svg } = $.ui.resolve(e)
+    const print = await read($, drawing)
+
+    return <Svg source={blueprintSvg(print)} alt={`A blueprint of a 3DBenchy ${print ? 'printed as far as the running print' : 'being printed'}`} isInteractive />
   })
 
   // The print beside the prompt while one runs, for a session with the pane closed.

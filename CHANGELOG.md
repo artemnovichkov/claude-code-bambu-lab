@@ -2,6 +2,12 @@
 
 Each version's section becomes its GitHub release's notes when its `v<version>` tag is pushed.
 
+## Unreleased
+
+### Added
+
+- A blueprint theme for the desktop app, off until `/bambu theme on`: a 3DBenchy on a cyanotype sheet behind the chat, printed as far as the running print, its current layer in the feeding spool's colour. A paused print stands still; with none running, the boat prints itself in a loop.
+
 ## 0.5.1 - 2026-12-28
 
 ### Added

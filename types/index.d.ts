@@ -54,6 +54,9 @@ export type PrinterView = {
   last?: { name: string; verb: string; tone: Tone; when: string }
 }
 
+/** What the theme's drawing takes from the running print: how many of its 72 layers stand, and the filament's colour where it shows on the sheet. */
+export type Drawing = { row: number; paused: boolean; ink: string | null }
+
 declare module 'claude-code' {
   /** The mod's own tool, so a hook on it type-checks whatever MCP servers are connected. */
   interface McpToolInputs {
@@ -65,6 +68,8 @@ declare module 'claude-code' {
       confirm: string
       /** The object ids picked to skip while the picker is open; null when it's closed. */
       skip: number[] | null
+      /** The running print as the theme draws it; null without one. */
+      drawing: Drawing | null
     }
   }
 }
