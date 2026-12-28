@@ -2,6 +2,21 @@
 
 Each version's section becomes its GitHub release's notes when its `v<version>` tag is pushed.
 
+## 0.5.0 - 2026-12-28
+
+### Added
+
+- Claude can read the printer: the read-only `status` tool answers with the print, temperatures, the nozzle fitted, each AMS slot (filament, colour, percent and grams left) and the printer's errors in words. Ask "what's in slot 3?" or "is it done?".
+- A notification when a print finishes, fails or is stopped, and when the printer reports an error. The `notify` setting turns it into a toast.
+- The running print's percentage and time left beside the prompt, in the terminal and the desktop app. The `progress` setting turns it off.
+
+### Changed
+
+- Several open sessions are one client of Bambu Lab: one bridge follows the printer, the others show what it sees and pass their buttons to it. One of them takes over when its session ends.
+- Buttons reach the bridge through its input instead of command files, and a bridge exits when its session does.
+- A pause after the cloud refuses a request outlasts a restart.
+- `bridge.log` lines carry the bridge's process id, and its version when it starts.
+
 ## 0.4.3 - 2026-12-25
 
 ### Fixed

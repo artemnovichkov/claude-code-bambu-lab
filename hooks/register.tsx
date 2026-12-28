@@ -1,11 +1,10 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, PluginOptions, Register } from 'claude-code'
+import type { Child, EngineInterface, PluginOptions, Register } from 'claude-code'
 
 import type { AmsUnit, PlateObject, PrinterView, Slot, Tone } from '../types'
 
 const PANE = 'bambu'
 const view = atom({ plugin: 'bambu', key: 'view' } as const, null as PrinterView | null)
-const commands = atom({ plugin: 'bambu', key: 'commands' } as const, '')
 const confirm = atom({ plugin: 'bambu', key: 'confirm' } as const, '')
 const skip = atom({ plugin: 'bambu', key: 'skip' } as const, null as number[] | null)
 
@@ -44,6 +43,9 @@ const ICONS: Record<string, string> = {
 
 // The plate thumbnails the bridge wrote, base64 by path; a path is one task's.
 const thumbs = new Map<string, string>()
+
+// The bridge this load holds open; a reload ends it and starts another.
+let bridge: Child | null = null
 
 /** The filled and the empty part of a bar `cells` long: one glyph for both, so they share a width in any face. */
 function bar(percent: number, cells: number): [string, string] {
@@ -190,55 +192,83 @@ function plateSvg(objects: PlateObject[], bed: number[], picked: number[]): stri
   )
 }
 
-/** Drops a command file where the bridge picks it up. */
+/** Writes a command to the bridge's input, a JSON object on a line. */
 async function sendCommand($: EngineInterface, cmd: string, extra: Record<string, unknown> = {}) {
   await update($, confirm, () => '')
-  const dir = await read($, commands)
-  if (!dir) {
+  if (!bridge) {
     $.ui.toast('Bambu: the bridge is not running')
     return
   }
-  await $.fs.write(`${dir}/${await $.clock.now()}-${cmd}.json`, JSON.stringify({ ...extra, cmd }))
+  try {
+    await $.process.send({ token: bridge, text: `${JSON.stringify({ ...extra, cmd })}\n` })
+  } catch {
+    $.ui.toast('Bambu: the bridge is not running')
+  }
 }
 
-/** Runs bridge/bridge.py for the session's life, restarting it when it dies. */
+/** A native notification where the person's settings allow one, else a toast. */
+async function tell($: EngineInterface, options: PluginOptions, note: { title?: string; text?: string; key?: string }) {
+  const text = note.text ?? ''
+  if (!text) return
+  const title = note.title || 'Bambu'
+  if (options.notify !== 'off') {
+    try {
+      const sent = await $.ui.notify(text, { title, ...(note.key ? { key: `bambu-${note.key}` } : {}) })
+      if (sent.isSent) return
+    } catch {
+      // refused by a hook above: the toast still tells
+    }
+  }
+  $.ui.toast(`${title}: ${text}`)
+}
+
+/** Holds bridge/bridge.py open for the session's life, restarting it when it dies. */
 async function runBridge($: EngineInterface, options: PluginOptions) {
   const env = { BAMBU_REGION: String(options.region ?? 'global'), BAMBU_PRINTER: String(options.printer ?? '') }
   for (let attempt = 0; attempt < 20; attempt++) {
     let buffer = ''
+    let started = 0
     try {
-      const bridge = $.process.spawn({ argv: ['python3', '-I', `${$.plugin.root}/bridge/bridge.py`], env })
-      for await (const { stream, text } of bridge) {
-        if (stream === 'stderr') {
-          $.ui.log(`bambu: ${text.trim()}`, { to: 'debug' })
+      started = await $.clock.now()
+      const { token } = await $.process.open({ argv: ['python3', '-I', `${$.plugin.root}/bridge/bridge.py`], env })
+      bridge = token
+      for (;;) {
+        const piece = await $.process.read({ token })
+        if ('exit' in piece) break
+        if (!('text' in piece)) continue
+        if (piece.stream === 'stderr') {
+          $.ui.log(`bambu: ${piece.text.trim()}`, { to: 'debug' })
           continue
         }
-        buffer += text
+        buffer += piece.text
         let end = buffer.indexOf('\n')
         while (end >= 0) {
           const line = buffer.slice(0, end)
           buffer = buffer.slice(end + 1)
           end = buffer.indexOf('\n')
-          let message: { view?: PrinterView; commands?: string; toast?: string; error?: string }
+          let message: { view?: PrinterView; toast?: string; error?: string; notify?: { title?: string; text?: string; key?: string } }
           try {
             message = JSON.parse(line)
           } catch {
-            continue
+            continue // a blank line is the bridge checking the pipe
           }
           if (message.view) {
             await update($, view, () => message.view ?? null)
             // A pick belongs to one print.
             if (message.view.kind !== 'active') await update($, skip, () => null)
           }
-          if (message.commands) await update($, commands, () => message.commands ?? '')
           if (message.toast) $.ui.toast(message.toast)
           if (message.error) $.ui.toast(`Bambu: ${message.error}`)
+          if (message.notify) void tell($, options, message.notify)
         }
       }
     } catch (error) {
       $.ui.log(`bambu: bridge stopped: ${String(error)}`, { to: 'debug' })
     }
+    bridge = null
     try {
+      // A bridge that ran for a while earned its restarts back.
+      if (started && (await $.clock.now()) - started > 60_000) attempt = 0
       await $.clock.sleep(5000)
     } catch {
       return // unloaded
@@ -250,6 +280,61 @@ async function runBridge($: EngineInterface, options: PluginOptions) {
   }))
 }
 
+/** The printer as the model reads it: the view less what only the pane draws. */
+function statusOf(v: PrinterView | null): Record<string, unknown> {
+  if (!v) return { state: 'starting', note: 'The bridge has not reported yet; ask again in a few seconds.' }
+  if (v.kind === 'signed-out' || v.kind === 'looking') return { state: v.kind, note: v.message ?? '' }
+  const ams = (v.ams ?? []).map(unit => ({
+    unit: unit.label,
+    ...(unit.humidity === undefined ? {} : { humidityPercent: unit.humidity }),
+    slots: unit.slots.map(slot =>
+      slot.empty
+        ? { slot: slot.name, empty: true }
+        : {
+            slot: slot.name,
+            filament: slot.brand || slot.type,
+            type: slot.type,
+            color: slot.color,
+            ...(slot.remain >= 0 ? { remainPercent: slot.remain } : {}),
+            ...(slot.grams === undefined ? {} : { remainGrams: slot.grams }),
+            ...(slot.active ? { feeding: true } : {}),
+          },
+    ),
+  }))
+
+  return {
+    state: v.kind,
+    printer: v.device ?? '',
+    ...(v.model ? { model: v.model } : {}),
+    ...(v.nozzle ? { nozzle: v.nozzle } : {}),
+    connected: v.connected ?? false,
+    stage: v.stage?.label ?? '',
+    ...(v.kind === 'active'
+      ? {
+          print: {
+            name: v.name ?? '',
+            settings: v.settings ?? '',
+            percent: v.percent ?? 0,
+            layer: v.layer ?? 0,
+            layers: v.layers ?? 0,
+            paused: v.paused ?? false,
+            ...(v.left ? { left: v.left } : {}),
+            ...(v.done ? { done: v.done } : {}),
+            ...(v.speed ? { speed: v.speed } : {}),
+            objects: (v.objects ?? []).map(o => ({ name: o.name, skipped: o.skipped })),
+          },
+        }
+      : {}),
+    ...(v.last ? { lastPrint: { name: v.last.name, result: v.last.verb, when: v.last.when } } : {}),
+    temperatures: (v.temps ?? []).map(t => ({ part: t.label, celsius: t.current, target: t.target })),
+    ams,
+    errors: v.hms ?? [],
+    notices: v.notices ?? [],
+    ...(v.light === null || v.light === undefined ? {} : { light: v.light ? 'on' : 'off' }),
+    ...(v.error ? { connectionError: v.error } : {}),
+  }
+}
+
 export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     const started = await next(e)
@@ -257,6 +342,20 @@ export const register: Register = (on, options) => {
       name: 'bambu',
       description: 'Show the Bambu Lab printer pane, or sign in or out',
       argumentHint: '[sign-in | sign-out | refresh]',
+    })
+    await $.tool.register({
+      name: 'status',
+      title: 'Bambu printer status',
+      description:
+        "The live state of the person's Bambu Lab 3D printer, from Bambu Lab's cloud: whether it is printing, paused, " +
+        'finished or idle; the print (name, percent, layer, time left); nozzle, bed and chamber temperatures; the nozzle ' +
+        'fitted; each AMS slot (filament type, colour as #RRGGBB, percent and grams left, which one is feeding); and the ' +
+        "printer's own errors and notices in words. Read-only: it never starts, pauses or stops anything. Use it instead " +
+        'of asking the person what is loaded or whether a print has finished.',
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+      isDeferred: false,
+      isReadOnly: true,
+      isConcurrencySafe: true,
     })
     if (options.pane !== 'command') void $.ui.open({ id: PANE, title: 'Bambu' })
     void runBridge($, options)
@@ -274,6 +373,25 @@ export const register: Register = (on, options) => {
     await $.ui.open({ id: PANE, title: 'Bambu' })
 
     return { text: 'Bambu pane opened.' }
+  })
+
+  on('tool.run', { tool: 'mcp__bambu__status' }, async $ => {
+    // An MCP-named tool's result is text (or content blocks): an object is refused once the model calls it.
+    return { result: JSON.stringify(statusOf(await read($, view))) }
+  })
+
+  // The print beside the prompt while one runs, for a session with the pane closed.
+  on('ui.render', { component: 'BesidePrompt' }, async ($, e, next) => {
+    const v = await read($, view)
+    if (options.progress === 'off' || !v || v.kind !== 'active') return next(e)
+    const { Text } = $.ui.resolve(e)
+    const percent = `${v.percent ?? 0}%`
+    const left = v.paused ? 'paused' : (v.left ?? '').replace(/ left.*$/, '')
+    const long = left ? `Print ${percent} · ${left}` : `Print ${percent}`
+    const text = [long, `Print ${percent}`, percent].find(t => t.length <= e.props.maxColumns)
+    if (!text) return next(e)
+
+    return <Text color={v.hms?.length ? 'error' : v.paused ? 'warning' : undefined} dimColor={!v.paused && !v.hms?.length}>{text}</Text>
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {

@@ -18,6 +18,8 @@ Buttons in the pane turn the chamber light on and off, pause, resume or stop a p
 
 Status comes live from Bambu Lab's cloud, the same way Bambu Studio and Bambu Handy get it, so the printer can be anywhere with a connection.
 
+Claude reads the printer too: ask "what's in the third AMS slot?" or "is the print done?" and it calls the plugin's read-only `status` tool instead of asking you. A finished, failed or stopped print raises a notification, and so does an error the printer reports. While a print runs, its percentage and time left sit beside the prompt.
+
 <p align="center">
   <img src="assets/screenshots/printing-dark.png" width="476" alt="The pane during a print of a spoon rest: temperature chips, a printer notice, the print card with its settings, progress, time left and layer, Skip, Pause and Stop, and the AMS with four spools, the one in use feeding below it">
 </p>
@@ -57,6 +59,12 @@ In `/plugin` → bambu → configure:
 | `region` | `global`, or `china` for an account made on bambulab.cn. Sign in again after changing it. |
 | `printer` | Which printer to show, by its name in Bambu Studio or the end of its serial number. Empty shows the first one. |
 | `pane` | `auto` opens the pane when a session starts; `command` opens it only with `/bambu`. |
+| `notify` | `on` raises a notification when a print finishes, fails or stops and when the printer reports an error; `off` shows a toast in the session instead. |
+| `progress` | `on` shows the running print's percentage and time left beside the prompt; `off` leaves it to the pane. |
+
+## What Claude can read
+
+The `status` tool (`mcp__bambu__status`) answers with the printer's state, the print (name, settings, percent, layer, time left), temperatures, the nozzle fitted, each AMS slot (filament, colour, percent and grams left) and the printer's errors and notices in words. It only reads: pausing, stopping and skipping stay with the pane's buttons.
 
 ## Commands
 
@@ -66,9 +74,9 @@ In `/plugin` → bambu → configure:
 
 ## How it works
 
-The plugin's hooks module draws the pane and starts `bridge/bridge.py`, a small Python program that signs in to Bambu Lab's cloud API, follows the printer's reports over MQTT (TLS, port 8883), and prints the printer's state as JSON lines for the pane. Buttons reach the bridge through command files in `~/Library/Application Support/claude-bambu/commands`. That folder also holds the bridge's state, cached thumbnails and `bridge.log`, which never contains tokens, passwords or serial numbers.
+The plugin's hooks module draws the pane and starts `bridge/bridge.py`, a small Python program that signs in to Bambu Lab's cloud API, follows the printer's reports over MQTT (TLS, port 8883), and prints the printer's state as JSON lines for the pane. Buttons reach the bridge through its standard input. `~/Library/Application Support/claude-bambu` holds the bridge's state, cached thumbnails and `bridge.log`, which never contains tokens, passwords or serial numbers.
 
-Each Claude Code session runs its own bridge, so several open sessions mean several connections to Bambu's broker.
+Each Claude Code session starts a bridge, but only one of them talks to Bambu Lab: the others show what it sees and pass their buttons to it, and one of them takes over when its session ends. So several open sessions are still one connection to Bambu's broker and one client of its API.
 
 ## Known limits
 

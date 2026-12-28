@@ -1,4 +1,23 @@
 import { expect, test } from 'claude-code/testing'
+import type { TestBody } from 'claude-code/testing'
+
+type On = Parameters<TestBody>[1]
+
+/** Stands in for the held bridge: it prints `lines`, then stays quiet; what the mod writes lands in `sent`. */
+function bridge(on: On, lines: unknown[], sent: string[] = [], opened: (env: Record<string, string> | undefined) => void = () => {}) {
+  const pieces = lines.map(line => ({ stream: 'stdout' as const, text: JSON.stringify(line) + '\n' }))
+  on('process.open', (_, e) => {
+    opened(e.env)
+    return { value: {} }
+  })
+  on('process.read', async () => ({ value: pieces.shift() ?? (await new Promise<never>(() => {})) }))
+  on('process.send', (_, e) => {
+    if ('text' in e) sent.push(e.text)
+    return { value: undefined }
+  })
+  on('clock.now', () => ({ value: 1 }))
+  on('tool.register', (_, e) => ({ value: { tool: `mcp__bambu__${e.name}` } }))
+}
 
 const PANE = {
   plugin: 'bambu',
@@ -75,11 +94,7 @@ for (const [name, view] of [['printing', PRINTING], ['idle', IDLE]] as const) {
     on('fs.read', () => ({ value: { base64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==' } }))
     on('ui.log', () => ({ value: undefined }))
     on('ui.toast', () => ({ value: undefined }))
-    on('process.spawn', async function* () {
-      yield { stream: 'stdout' as const, text: JSON.stringify({ commands: '/tmp/cmd' }) + '\n' }
-      yield { stream: 'stdout' as const, text: JSON.stringify({ view }) + '\n' }
-      return { value: { code: 0, signal: null } }
-    })
+    bridge(on, [{ view }])
 
     await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
 
@@ -123,11 +138,7 @@ test('a narrow terminal pane drops the AMS percentages, then the types', async (
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('ui.log', () => ({ value: undefined }))
-  on('process.spawn', async function* () {
-    yield { stream: 'stdout' as const, text: JSON.stringify({ commands: '/tmp/cmd' }) + '\n' }
-    yield { stream: 'stdout' as const, text: JSON.stringify({ view: IDLE }) + '\n' }
-    return { value: { code: 0, signal: null } }
-  })
+  bridge(on, [{ view: IDLE }])
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
 
   for (const [columns, text] of [[36, /^■ PLA  ■ PETG  ■ PLA  ■ PLA$/], [20, /^■ ■ ■◂ ■$/]] as const) {
@@ -138,52 +149,35 @@ test('a narrow terminal pane drops the AMS percentages, then the types', async (
 })
 
 test('signed out, the pane offers sign-in and hands it to the bridge', { options: { region: 'china', printer: 'Workshop P2S' } }, async ($, on) => {
-  const written: string[] = []
+  const sent: string[] = []
   let env: Record<string, string> | undefined
   on('command.register', () => ({ value: { command: 'bambu' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('ui.log', () => ({ value: undefined }))
-  on('clock.now', () => ({ value: 1 }))
-  on('fs.write', (_, e) => {
-    written.push(`${e.path} ${e.text}`)
-    return { value: undefined }
-  })
-  on('process.spawn', async function* (_, e) {
-    env = e.env
-    yield { stream: 'stdout' as const, text: JSON.stringify({ commands: '/tmp/cmd' }) + '\n' }
-    yield { stream: 'stdout' as const, text: JSON.stringify({ view: { kind: 'signed-out', message: 'Sign in to Bambu Lab' } }) + '\n' }
-    return { value: { code: 0, signal: null } }
+  bridge(on, [{ view: { kind: 'signed-out', message: 'Sign in to Bambu Lab' } }], sent, e => {
+    env = e
   })
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
-  expect(env).toEqual({ BAMBU_REGION: 'china', BAMBU_PRINTER: 'Workshop P2S' })
 
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
     await ui.press({ key: 'sign-in' })
     await ui.unmount()
   }
-  expect(written).toEqual(['/tmp/cmd/1-sign-in.json {"cmd":"sign-in"}', '/tmp/cmd/1-sign-in.json {"cmd":"sign-in"}'])
+  expect(env).toEqual({ BAMBU_REGION: 'china', BAMBU_PRINTER: 'Workshop P2S' })
+  expect(sent).toEqual(['{"cmd":"sign-in"}\n', '{"cmd":"sign-in"}\n'])
 })
 
 test('skipping objects takes a pick and a second press, then hands the ids to the bridge', async ($, on) => {
-  const written: string[] = []
+  const sent: string[] = []
   on('command.register', () => ({ value: { command: 'bambu' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('ui.log', () => ({ value: undefined }))
   on('ui.toast', () => ({ value: undefined }))
   on('fs.read', () => ({ value: { base64: '' } }))
-  on('clock.now', () => ({ value: 1 }))
-  on('fs.write', (_, e) => {
-    written.push(`${e.path} ${e.text}`)
-    return { value: undefined }
-  })
-  on('process.spawn', async function* () {
-    yield { stream: 'stdout' as const, text: JSON.stringify({ commands: '/tmp/cmd' }) + '\n' }
-    yield { stream: 'stdout' as const, text: JSON.stringify({ view: PRINTING }) + '\n' }
-    return { value: { code: 0, signal: null } }
-  })
+  bridge(on, [{ view: PRINTING }], sent)
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
 
   for (const surface of ['desktop', 'terminal'] as const) {
@@ -201,25 +195,17 @@ test('skipping objects takes a pick and a second press, then hands the ids to th
     expect(await ui.find({ key: 'skip-confirm' })).toBeUndefined()
     await ui.unmount()
   }
-  expect(written).toEqual(['/tmp/cmd/1-skip.json {"objects":[81],"cmd":"skip"}', '/tmp/cmd/1-skip.json {"objects":[81],"cmd":"skip"}'])
+  expect(sent).toEqual(['{"objects":[81],"cmd":"skip"}\n', '{"objects":[81],"cmd":"skip"}\n'])
 })
 
 test('picking every object left offers no skip', async ($, on) => {
-  const written: string[] = []
+  const sent: string[] = []
   on('command.register', () => ({ value: { command: 'bambu' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('ui.log', () => ({ value: undefined }))
   on('fs.read', () => ({ value: { base64: '' } }))
-  on('fs.write', (_, e) => {
-    written.push(e.path)
-    return { value: undefined }
-  })
-  on('process.spawn', async function* () {
-    yield { stream: 'stdout' as const, text: JSON.stringify({ commands: '/tmp/cmd' }) + '\n' }
-    yield { stream: 'stdout' as const, text: JSON.stringify({ view: PRINTING }) + '\n' }
-    return { value: { code: 0, signal: null } }
-  })
+  bridge(on, [{ view: PRINTING }], sent)
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
 
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
@@ -230,5 +216,130 @@ test('picking every object left offers no skip', async ($, on) => {
   await ui.press({ key: 'skip-picked' })
   expect(await ui.find({ key: 'skip-confirm' })).toBeUndefined()
   await ui.unmount()
-  expect(written).toEqual([])
+  expect(sent).toEqual([])
+})
+
+test('the model reads the printer through the status tool', async ($, on) => {
+  on('command.register', () => ({ value: { command: 'bambu' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('ui.log', () => ({ value: undefined }))
+  const view = {
+    ...PRINTING,
+    model: 'P2S',
+    nozzle: '0.4 mm hardened steel',
+    ams: [{ label: 'AMS', slots: [{ ...PRINTING.ams[0]?.slots[0], brand: 'PLA Basic', grams: 900 }, { type: '', color: '', remain: -1, active: false, empty: true, name: 'A2' }] }],
+  }
+  bridge(on, [{ view }])
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+  // The pane drawn means the bridge's view has arrived.
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: /3DBenchy/ })).toBeDefined()
+  await ui.unmount()
+  const answer = await $.tool.call({ tool: 'mcp__bambu__status' })
+  expect(typeof answer.result).toBe('string')
+  expect(JSON.parse(String(answer.result))).toEqual({
+    state: 'active',
+    printer: 'Workshop P2S',
+    model: 'P2S',
+    nozzle: '0.4 mm hardened steel',
+    connected: true,
+    stage: 'Printing',
+    print: {
+      name: '3DBenchy',
+      settings: '0.2mm layer, 2 walls, 15% infill',
+      percent: 19,
+      layer: 223,
+      layers: 386,
+      paused: false,
+      left: '2h 37m left',
+      done: 'done 17:23',
+      objects: [
+        { name: 'Hull', skipped: false },
+        { name: 'Hull', skipped: false },
+        { name: 'Hull', skipped: true },
+      ],
+    },
+    temperatures: [{ part: 'Nozzle', celsius: 216, target: 220 }],
+    ams: [
+      {
+        unit: 'AMS',
+        slots: [
+          { slot: 'A1', filament: 'PLA Basic', type: 'PLA', color: '#FFFFFF', remainPercent: 90, remainGrams: 900, feeding: true },
+          { slot: 'A2', empty: true },
+        ],
+      },
+    ],
+    errors: [],
+    notices: ['Recalibrate the motor noise cancellation.'],
+    light: 'on',
+  })
+  // Nothing the pane alone draws, and no path on the person's disk.
+  expect(String(answer.result)).not.toMatch(/plate\.png|box/)
+})
+
+for (const setting of ['on', 'off'] as const) {
+  test(`a finished print is told by ${setting === 'on' ? 'a notification' : 'a toast alone'}`, { options: { notify: setting } }, async ($, on) => {
+    const told: string[] = []
+    on('command.register', () => ({ value: { command: 'bambu' } }))
+    on('ui.open', () => ({ value: { isPlaced: true } }))
+    on('session.start', (_, e) => ({ cwd: e.cwd }))
+    on('ui.log', () => ({ value: undefined }))
+    on('ui.notify', (_, e) => {
+      told.push(`notify ${e.title} | ${e.text} | ${e.key}`)
+      return { value: { isSent: true as const, channel: 'client' as const } }
+    })
+    on('ui.toast', (_, e) => {
+      told.push(`toast ${e.text}`)
+      return { value: undefined }
+    })
+    bridge(on, [{ notify: { title: 'Print finished', text: '3DBenchy finished on Workshop', key: 'print' } }, { view: IDLE }])
+    await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+    const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+    await ui.unmount()
+
+    expect(told).toEqual([
+      setting === 'on' ? 'notify Print finished | 3DBenchy finished on Workshop | bambu-print' : 'toast Print finished: 3DBenchy finished on Workshop',
+    ])
+  })
+}
+
+const BESIDE = {
+  plugin: 'bambu',
+  component: 'BesidePrompt',
+  props: { maxColumns: 30, floatRows: 0, floatColumns: 0, isWorking: false, view: {} },
+} as const
+
+test('a running print shows beside the prompt, shorter where there is less room', async ($, on) => {
+  on('command.register', () => ({ value: { command: 'bambu' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('ui.log', () => ({ value: undefined }))
+  bridge(on, [{ view: PRINTING }])
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    for (const [maxColumns, text] of [[30, /^Print 19% · 2h 37m$/], [12, /^Print 19%$/], [3, /^19%$/]] as const) {
+      const ui = await $.ui.mount({ ...BESIDE, surface, props: { ...BESIDE.props, maxColumns } })
+      expect(await ui.find({ type: 'Text', text })).toBeDefined()
+      await ui.unmount()
+    }
+    const none = await $.ui.mount({ ...BESIDE, surface, props: { ...BESIDE.props, maxColumns: 2 } })
+    expect(await none.find({ type: 'Text' })).toBeUndefined()
+    await none.unmount()
+  }
+})
+
+test('an idle printer, or the setting off, leaves the prompt alone', { options: { progress: 'off' } }, async ($, on) => {
+  on('command.register', () => ({ value: { command: 'bambu' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('ui.log', () => ({ value: undefined }))
+  bridge(on, [{ view: PRINTING }])
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+  const ui = await $.ui.mount({ ...BESIDE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text' })).toBeUndefined()
+  await ui.unmount()
 })

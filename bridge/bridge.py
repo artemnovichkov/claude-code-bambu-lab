@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
 """The bambu mod's bridge: follows a Bambu Lab printer through Bambu Lab's cloud.
 
-The mod starts it with stdin closed and reads stdout, one JSON object per line:
+The mod holds it open on both pipes. It reads stdout, one JSON object per line:
 
-    {"view": {...}, "commands": "<folder>"}   the printer, ready to draw (types/index.d.ts)
+    {"view": {...}}                            the printer, ready to draw (types/index.d.ts)
     {"toast": "..."} or {"error": "..."}       how a command went
+    {"notify": {"title", "text", "key"}}       a print ended, or the printer wants attention
 
-Commands are files the mod drops into that folder, {"cmd": "<name>"} each:
-sign-in, sign-out, light, pause, resume, stop, refresh.
+and writes commands to stdin, {"cmd": "<name>"} per line: sign-in, sign-out, light, pause,
+resume, stop, skip, refresh. Stdin closing means the mod is gone, and the bridge exits.
+
+One bridge per machine (per region and printer setting) is the leader: it holds
+bridge.lock, talks to Bambu Lab and writes each view to view.json. Every other session's
+bridge follows: it relays view.json, hands its commands to the leader through the inbox
+folder, reads the answers from replies, and takes over when the lock comes free.
 
 Sign-in asks for the email, the password (a hidden field) and any code Bambu sends in
 macOS dialogs, so the password never passes through the mod and is never stored. The
@@ -15,12 +21,14 @@ tokens Bambu answers with go to the Keychain, service "claude-bambu".
 
 BAMBU_REGION ("china" for a bambulab.cn account) and BAMBU_PRINTER (a name or the end of a
 serial) come from the mod's settings. BAMBU_FIXTURE=<file.jsonl> plays recorded MQTT
-messages, one per line, instead of signing in.
+messages, one per line, instead of signing in, alone; with BAMBU_ROOT=<folder>, which
+stands in for the data folder, fixture bridges lead and follow each other there.
 
 Standard library only, for the python3 that ships with macOS.
 """
 
 import calendar
+import fcntl
 import hashlib
 import http.cookies
 import json
@@ -29,6 +37,7 @@ import re
 import secrets
 import socket
 import ssl
+import stat
 import struct
 import subprocess
 import sys
@@ -39,8 +48,7 @@ import urllib.parse
 import urllib.request
 import zlib
 
-ROOT = os.path.join(os.path.expanduser("~"), "Library", "Application Support", "claude-bambu")
-COMMANDS = os.path.join(ROOT, "commands")
+ROOT = os.environ.get("BAMBU_ROOT") or os.path.join(os.path.expanduser("~"), "Library", "Application Support", "claude-bambu")
 COVERS = os.path.join(ROOT, "covers")
 STATE_FILE = os.path.join(ROOT, "state.json")
 HMS_FILE = os.path.join(ROOT, "hms-tables.json")
@@ -65,8 +73,19 @@ def own_version():
 HEADERS = {"User-Agent": "claude-bambu/" + own_version(), "Accept": "application/json"}
 
 FIXTURE = os.environ.get("BAMBU_FIXTURE") or ""
+# A fixture plays alone, unless BAMBU_ROOT gives it a folder of its own to share with other bridges.
+SHARED = not FIXTURE or bool(os.environ.get("BAMBU_ROOT"))
 REGION = "china" if (os.environ.get("BAMBU_REGION") or "").lower() == "china" else "global"
 WANTED_PRINTER = (os.environ.get("BAMBU_PRINTER") or "").strip().lower()
+
+# Sessions set up alike share one leader; another region or printer has its own.
+INSTANCE = "" if (REGION, WANTED_PRINTER) == ("global", "") else "-" + hashlib.sha1(
+    (REGION + "\n" + WANTED_PRINTER).encode()).hexdigest()[:8]
+LOCK_FILE = os.path.join(ROOT, "bridge%s.lock" % INSTANCE)
+VIEW_FILE = os.path.join(ROOT, "view%s.json" % INSTANCE)
+INBOX = os.path.join(ROOT, "inbox" + INSTANCE)   # not "commands": 0.4 bridges still poll that one
+REPLIES = os.path.join(ROOT, "replies")
+COMMAND_NAMES = ("sign-in", "sign-out", "refresh", "light", "pause", "resume", "stop", "skip")
 
 ACTIVE_STATES = {"PREPARE", "RUNNING", "PAUSE", "SLICING", "INIT"}
 SPEEDS = {1: "Silent", 3: "Sport", 4: "Ludicrous"}
@@ -101,15 +120,19 @@ def log(*parts):
         if os.path.exists(LOG_FILE) and os.path.getsize(LOG_FILE) > 256 * 1024:
             os.replace(LOG_FILE, LOG_FILE + ".1")
         with open(LOG_FILE, "a") as f:
-            f.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), " ".join(str(p) for p in parts)))
+            f.write("%s [%d] %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), os.getpid(), " ".join(str(p) for p in parts)))
     except OSError:
         pass
 
 
 def emit(message):
+    emit_raw(json.dumps(message, ensure_ascii=False, separators=(",", ":")))
+
+
+def emit_raw(line):
     try:
         with out_lock:
-            sys.stdout.write(json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n")
+            sys.stdout.write(line + "\n")
             sys.stdout.flush()
     except OSError:
         os._exit(0)  # the mod went away
@@ -190,7 +213,9 @@ class Cloud:
         self.access = keychain_get("access")
         self.refresh = keychain_get("refresh")
         self.signed_out = ""
-        self.paused_until, self.paused_by = 0.0, 0
+        # Kept in state.json, so a new leader doesn't ask again what the cloud just refused.
+        self.paused_until = number(saved.get("paused_until"), 0.0) or 0.0
+        self.paused_by = int(number(saved.get("paused_by"), 0) or 0)
 
     @property
     def urls(self):
@@ -262,13 +287,17 @@ class Cloud:
         if status >= 400:
             log("cloud: HTTP", status, path.split("?")[0] or "two-factor sign-in")  # the query can hold a serial
         if status in (403, 429) and signed:
-            self.paused_until, self.paused_by = time.time() + REFUSED_PAUSE, status
+            self.resume_at(time.time() + REFUSED_PAUSE, status)
         if status == 401 and signed and again:
             if self.renew(token):
                 return self.call(method, path, body, signed, url, again=False)
             self.forget("Bambu Lab signed this bridge out; sign in again")
             raise Problem("Bambu Lab signed this bridge out; sign in again")
         return status, answer, got
+
+    def resume_at(self, when, status=0):
+        self.paused_until, self.paused_by = when, status
+        saved.put(paused_until=when, paused_by=status)
 
     def get(self, path):
         status, answer, _ = self.call("GET", path)
@@ -354,7 +383,7 @@ def sign_in():
     else:
         saved.put(email=email, uid="", devices=[], tasks={})
     session.devices_at = 0
-    cloud.paused_until = 0.0
+    cloud.resume_at(0.0)
     log("sign-in: done")
     session.wake()
     return "Signed in to Bambu Lab"
@@ -497,12 +526,14 @@ class Printer:
     def __init__(self, device):
         self.serial = device["dev_id"]
         self.name = device.get("name") or ""
+        self.model = device.get("model") or ""
         self.online = device.get("online")
         self.lock = threading.Lock()
         self.report = {}
         self.report_at = 0.0
         self.remaining_at = 0.0
         self.finished_at = 0.0
+        self.stopped_at = 0.0  # when this bridge last sent "stop"
         self.connected = False
         self.error = ""
         self.tasks = list((saved.get("tasks") or {}).get(self.serial) or [])
@@ -656,8 +687,15 @@ class Printer:
             if "mc_remaining_time" in part and (part["mc_remaining_time"] != remaining or not self.remaining_at):
                 self.remaining_at = now
             after = job_of(self.report)
-            if before[0] in ACTIVE_STATES and after[0] in ("FINISH", "FAILED", "IDLE"):
+            ended = before[0] in ACTIVE_STATES and after[0] in ("FINISH", "FAILED", "IDLE")
+            if ended:
                 self.finished_at = now
+            stopped = now - self.stopped_at < 120
+        if ended and after[0] != "IDLE":
+            name = (self.task() or {}).get("design") or after[2] or "The print"
+            verb = "finished" if after[0] == "FINISH" else "was stopped" if stopped else "failed"
+            notify("Print %s" % ("finished" if after[0] == "FINISH" else "stopped" if stopped else "failed"),
+                   "%s %s on %s" % (name, verb, self.name or "the printer"), "print")
         if (before != after or time.time() - self.tasks_at > TASKS_EVERY) and not FIXTURE:
             self.tasks_at = time.time()
             background(self.fetch_tasks, 3 if before != after and before[0] else 0)
@@ -1140,9 +1178,15 @@ def ams_units(r):
             index = uid * 4 + int(number(tray.get("id"), 0)) if uid < 128 else uid
             kind = tray.get("tray_type") or ""
             remain = tray.get("remain")
-            slots.append({"type": kind, "color": hex_color(tray) if kind else "", "empty": not kind,
-                          "remain": remain if isinstance(remain, int) and kind else -1, "active": index == current,
-                          "name": "HT" if uid >= 128 else letter + str(int(number(tray.get("id"), 0)) + 1)})
+            slot = {"type": kind, "color": hex_color(tray) if kind else "", "empty": not kind,
+                    "remain": remain if isinstance(remain, int) and kind else -1, "active": index == current,
+                    "name": "HT" if uid >= 128 else letter + str(int(number(tray.get("id"), 0)) + 1)}
+            weight = number(tray.get("tray_weight"), 0)
+            if kind and tray.get("tray_sub_brands"):
+                slot["brand"] = str(tray["tray_sub_brands"])
+            if weight and slot["remain"] >= 0:
+                slot["grams"] = round(weight * slot["remain"] / 100)
+            slots.append(slot)
         label = "HT" if uid >= 128 else "AMS" + (" " + letter if len(units) > 1 else "")
         humidity = number(unit.get("humidity_raw"))
         out.append({"label": label, "slots": slots, **({"humidity": round(humidity)} if humidity is not None and 0 < humidity <= 100 else {})})
@@ -1152,6 +1196,19 @@ def ams_units(r):
             out.append({"label": "Ext", "slots": [{"type": tray["tray_type"], "color": hex_color(tray), "empty": False, "name": "Ext",
                                                    "remain": -1, "active": current in (254, int(number(tray.get("id"), -1)))}]})
     return out
+
+
+def nozzle_of(r):
+    """"0.4 mm hardened steel", from the report's own fields or newer firmware's device.nozzle."""
+    diameter, kind = r.get("nozzle_diameter"), r.get("nozzle_type")
+    device = r.get("device") if isinstance(r.get("device"), dict) else {}
+    for nozzle in (device.get("nozzle") or {}).get("info") or []:
+        if isinstance(nozzle, dict) and str(nozzle.get("id")) == "0":
+            diameter, kind = diameter or nozzle.get("diameter"), kind or nozzle.get("type")
+    size = number(diameter)
+    if not size:
+        return ""
+    return ("%g mm %s" % (size, str(kind or "").replace("_", " "))).strip()
 
 
 def stage_of(r):
@@ -1230,6 +1287,10 @@ def build_view():
     task = printer.task()
     view = {"kind": kind, "device": printer.name, "connected": connected, "error": error, "light": light_on(r),
             "thumb": cover_for(task), "stage": {"label": label, "tone": tone}}
+    if printer.model:
+        view["model"] = printer.model
+    if nozzle_of(r):
+        view["nozzle"] = nozzle_of(r)
     view["hms"], view["notices"] = (texts[:2] for texts in hms.entries(r, printer.serial[:3]))
     if kind == "waiting":
         view["message"] = "Waiting for the printer…" if connected else "Reconnecting…" if error else "Connecting…"
@@ -1270,7 +1331,9 @@ def build_view():
 # ---------------------------------------------------------------- commands and output
 
 
-def run_command(cmd, entry=None):
+def run_command(cmd, entry=None, emit=None):
+    """Runs one command; `emit` takes its answer where the asker is another session's bridge."""
+    emit = emit or globals()["emit"]
     try:
         if cmd == "sign-in":
             emit({"toast": sign_in()})
@@ -1281,7 +1344,7 @@ def run_command(cmd, entry=None):
             emit({"toast": "Signed out of Bambu Lab"})
         elif cmd == "refresh":
             session.devices_at = 0
-            cloud.paused_until = 0.0  # the person asked, so try the API again now
+            cloud.resume_at(0.0)  # the person asked, so try the API again now
             if session.printer:
                 session.printer.tasks_at = 0.0
             session.wake()
@@ -1303,6 +1366,8 @@ def run_command(cmd, entry=None):
                 emit({"toast": skip_objects(printer, (entry or {}).get("objects"))})
             elif cmd in ("pause", "resume", "stop"):
                 printer.send({"print": {"sequence_id": "0", "command": cmd, "param": ""}})
+                if cmd == "stop":
+                    printer.stopped_at = time.time()
                 emit({"toast": {"pause": "Pausing the print", "resume": "Resuming the print", "stop": "Stopping the print"}[cmd]})
     except Problem as e:
         emit({"error": str(e)})
@@ -1331,40 +1396,134 @@ def skip_objects(printer, wanted):
     return "Skipping %d object%s" % (len(ids), "" if len(ids) == 1 else "s")
 
 
-def watch_commands():
-    busy = set()
+def notify(title, text, key):
+    """A notification for the leader's session; the other sessions' bridges toast it."""
+    notice.update(id=notice["id"] + 1, title=title, text=text)
+    emit({"notify": {"title": title, "text": text, "key": key}})
+    changed.set()
 
-    def run(cmd, entry):
+
+notice = {"id": 0, "title": "", "text": ""}
+leading = threading.Event()
+busy = set()
+busy_lock = threading.Lock()
+
+
+def start_command(cmd, entry, emit=None):
+    """Runs a command off the reading thread, one of a kind at a time."""
+    def run():
         try:
-            run_command(cmd, entry)
+            run_command(cmd, entry, emit)
         finally:
-            busy.discard(cmd)
+            with busy_lock:
+                busy.discard(cmd)
+    with busy_lock:
+        if cmd in busy:
+            return
+        busy.add(cmd)
+    background(run)
 
+
+def write_json(path, value):
+    with open(path + ".tmp", "w") as f:
+        json.dump(value, f, ensure_ascii=False, separators=(",", ":"))
+    os.chmod(path + ".tmp", 0o600)
+    os.replace(path + ".tmp", path)
+
+
+def read_json(path):
+    try:
+        with open(path) as f:
+            value = json.load(f)
+        return value if isinstance(value, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def watch_stdin():
+    """The mod's commands, a JSON object per line. The pipe closing means the mod is gone."""
+    sent = 0
+    for line in sys.stdin:
+        try:
+            entry = json.loads(line)
+            cmd = entry.get("cmd")
+        except (ValueError, AttributeError):
+            continue
+        if cmd not in COMMAND_NAMES:
+            continue
+        if leading.is_set():
+            start_command(cmd, entry)
+            continue
+        sent += 1
+        try:  # the leader answers into replies/<pid>-…
+            write_json(os.path.join(INBOX, "%d-%d.json" % (os.getpid(), sent)), dict(entry, reply=str(os.getpid())))
+        except OSError as e:
+            log("inbox:", e)
+            emit({"error": "Couldn't reach the bridge that follows the printer"})
+    log("stop: the mod closed the pipe")
+    os._exit(0)
+
+
+def watch_inbox():
+    """The leader's: commands the other sessions' bridges hand over."""
     while not stopping.wait(0.4):
         try:
-            names = sorted(n for n in os.listdir(COMMANDS) if n.endswith(".json"))
+            names = sorted(n for n in os.listdir(INBOX) if n.endswith(".json"))
         except OSError:
             continue
         for name in names:
-            path = os.path.join(COMMANDS, name)
+            path = os.path.join(INBOX, name)
             try:
-                with open(path) as f:
-                    entry = json.load(f) or {}
-                cmd = entry.get("cmd")
-            except (OSError, ValueError, AttributeError):
-                entry, cmd = None, None
+                fresh = time.time() - os.path.getmtime(path) < 60
+            except OSError:
+                continue
+            entry = read_json(path) or {}
             try:
                 os.remove(path)
             except OSError:
                 pass
-            if cmd in ("sign-in", "sign-out", "refresh", "light", "pause", "resume", "stop", "skip") and cmd not in busy:
-                busy.add(cmd)
-                background(run, cmd, entry)
+            cmd, asker = entry.get("cmd"), str(entry.get("reply") or "")
+            if not fresh or cmd not in COMMAND_NAMES or not asker.isdigit():
+                continue
+
+            def answer(message, asker=asker):
+                try:
+                    write_json(os.path.join(REPLIES, "%s-%d.json" % (asker, time.time_ns())), message)
+                except OSError as e:
+                    log("replies:", e)
+            start_command(cmd, entry, emit if asker == str(os.getpid()) else answer)
+
+
+def watch_replies():
+    """What the leader answered to this bridge's commands."""
+    mine = "%d-" % os.getpid()
+    while not stopping.wait(0.4):
+        try:
+            names = sorted(os.listdir(REPLIES))
+        except OSError:
+            continue
+        for name in names:
+            path = os.path.join(REPLIES, name)
+            if name.startswith(mine) and name.endswith(".json"):
+                message = read_json(path)
+                if message and ("toast" in message or "error" in message):
+                    emit(message)
+            else:
+                try:  # a bridge that left before its answer came
+                    if time.time() - os.path.getmtime(path) < 3600:
+                        continue
+                except OSError:
+                    continue
+            try:
+                os.remove(path)
+            except OSError:
+                pass
 
 
 def push_views():
     """A view on every change, at most once a second, and every 30 seconds for the clocks."""
     last = 0.0
+    alarms = None  # the HMS texts already told
     while not stopping.is_set():
         changed.wait(30)
         pause = 1.0 - (time.monotonic() - last)
@@ -1372,22 +1531,79 @@ def push_views():
             time.sleep(pause)
         changed.clear()
         try:
-            emit({"view": build_view(), "commands": COMMANDS})
+            view = build_view()
+            if "hms" in view and view.get("kind") in ("active", "idle"):
+                new = [text for text in view["hms"] if alarms is not None and text not in alarms]
+                alarms = set(view["hms"])
+                if new:
+                    notify("%s needs attention" % (view.get("device") or "The printer"), new[0], "hms")
+            emit({"view": view})
+            if SHARED:
+                write_json(VIEW_FILE, {"view": view, "notice": notice, "pid": os.getpid()})
         except Exception as e:
             log("view:", repr(e))
         last = time.monotonic()
 
 
+def take_lead():
+    """True once this bridge holds the lock; the file stays open for the process's life."""
+    try:
+        handle = open(LOCK_FILE, "a")
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    take_lead.handle = handle
+    return True
+
+
+def follow_leader():
+    """Relays the leader's views until the lock comes free. Returns to lead."""
+    seen, told, quiet = None, None, 0.0
+    while not take_lead():
+        try:
+            stamp = os.stat(VIEW_FILE).st_mtime_ns
+        except OSError:
+            stamp = None
+        if stamp and stamp != seen:
+            entry = read_json(VIEW_FILE)
+            if entry and isinstance(entry.get("view"), dict):
+                seen = stamp
+                emit({"view": entry["view"]})
+                latest = entry.get("notice") if isinstance(entry.get("notice"), dict) else {}
+                mark = (entry.get("pid"), latest.get("id"))
+                if told is not None and told[0] == mark[0] and mark[1] != told[1] and latest.get("text"):
+                    emit({"toast": "%s: %s" % (latest.get("title") or "Bambu", latest["text"])})
+                told = mark
+        time.sleep(0.5)
+        quiet += 0.5
+        if quiet >= 30:  # an empty line: writing is how a bridge learns the mod is gone
+            quiet = 0.0
+            emit_raw("")
+
+
 def main():
     global saved, cloud, hms
-    for folder in (ROOT, COMMANDS, COVERS):
+    for folder in (ROOT, INBOX, REPLIES, COVERS):
         os.makedirs(folder, exist_ok=True)
+    version = own_version()
+    # A pipe is the mod holding this bridge; anything else is a person trying it out.
+    try:
+        held = stat.S_ISFIFO(os.fstat(0).st_mode)
+    except (OSError, ValueError):
+        held = False
+    if held:
+        background(watch_stdin)
+    background(watch_replies)
+    if SHARED and not take_lead():
+        log("start", version, REGION, "following")
+        follow_leader()
     saved = Saved()
     cloud = Cloud()
     hms = Hms()
-    log("start", "fixture" if FIXTURE else REGION)
+    leading.set()
+    log("start", version, "fixture" if FIXTURE else REGION, "leading")
     background(session.run)
-    background(watch_commands)
+    background(watch_inbox)
     changed.set()
     try:
         push_views()

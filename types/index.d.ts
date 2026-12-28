@@ -3,7 +3,18 @@ export type Tone = 'ok' | 'info' | 'warn' | 'bad' | 'dim'
 export type Temperature = { label: string; current: number; target: number; heating: boolean }
 
 /** `name` is the slot's as the printer labels it: A1…A4, HT, Ext. */
-export type Slot = { type: string; color: string; remain: number; active: boolean; empty: boolean; name: string }
+export type Slot = {
+  type: string
+  color: string
+  remain: number
+  active: boolean
+  empty: boolean
+  name: string
+  /** The filament as its maker names it, such as "PLA Matte", where the spool's tag says. */
+  brand?: string
+  /** What `remain` comes to in grams, where the spool's tag gives its weight. */
+  grams?: number
+}
 
 /** `humidity` in percent, where the AMS reports it. */
 export type AmsUnit = { label: string; slots: Slot[]; humidity?: number }
@@ -16,6 +27,10 @@ export type PrinterView = {
   kind: 'signed-out' | 'looking' | 'offline' | 'waiting' | 'active' | 'idle'
   message?: string
   device?: string
+  /** The printer's model, as Bambu's cloud names it. */
+  model?: string
+  /** The nozzle fitted, such as "0.4 mm hardened steel". */
+  nozzle?: string
   connected?: boolean
   error?: string
   light?: boolean | null
@@ -40,10 +55,13 @@ export type PrinterView = {
 }
 
 declare module 'claude-code' {
+  /** The mod's own tool, so a hook on it type-checks whatever MCP servers are connected. */
+  interface McpToolInputs {
+    mcp__bambu__status: {}
+  }
   interface PluginState {
     bambu: {
       view: PrinterView | null
-      commands: string
       confirm: string
       /** The object ids picked to skip while the picker is open; null when it's closed. */
       skip: number[] | null

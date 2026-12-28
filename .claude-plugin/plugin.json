@@ -1,7 +1,7 @@
 {
   "name": "bambu",
-  "version": "0.4.3",
-  "description": "A Bambu Lab printer in a pane beside the chat: stage, progress, time left, temperatures, AMS filaments and the plate thumbnail, live from Bambu Lab's cloud.",
+  "version": "0.5.0",
+  "description": "A Bambu Lab printer in a pane beside the chat: stage, progress, time left, temperatures, AMS filaments and the plate thumbnail, live from Bambu Lab's cloud. Claude can read it too, and a finished print raises a notification.",
   "author": {
     "name": "Artem Novichkov"
   },
@@ -42,6 +42,26 @@
       "options": [
         "auto",
         "command"
+      ]
+    },
+    "notify": {
+      "type": "string",
+      "title": "Notifications",
+      "description": "on raises a notification when a print finishes, fails or stops, and when the printer reports an error; off shows a toast in the session instead.",
+      "default": "on",
+      "options": [
+        "on",
+        "off"
+      ]
+    },
+    "progress": {
+      "type": "string",
+      "title": "Progress beside the prompt",
+      "description": "on shows the running print's percentage and time left beside the prompt; off leaves it to the pane.",
+      "default": "on",
+      "options": [
+        "on",
+        "off"
       ]
     }
   }
