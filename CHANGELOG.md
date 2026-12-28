@@ -2,6 +2,12 @@
 
 Each version's section becomes its GitHub release's notes when its `v<version>` tag is pushed.
 
+## 0.5.1 - 2026-12-28
+
+### Added
+
+- A `status` call's row in the transcript carries a short summary of what it answered in place of raw JSON: the print and its percent, each AMS spool in its colour with type and percent left, temperatures, and the printer's notices and errors. It is a snapshot of that moment, so an old call never shows today's printer. The model still reads the full answer.
+
 ## 0.5.0 - 2026-12-28
 
 ### Added
